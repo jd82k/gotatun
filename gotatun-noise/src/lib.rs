@@ -1022,6 +1022,35 @@ mod tests {
         assert_packet_roundtrip(&mut my_tun, &mut their_tun);
     }
 
+    /// If both initiate at the same time, they must not both end up as responders, or nobody would
+    /// renew the session.
+    #[test]
+    #[cfg(feature = "mock_instant")]
+    fn crossing_handshakes_leave_an_initiator() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let my_init = create_handshake_init(&mut my_tun);
+        let their_init = create_handshake_init(&mut their_tun);
+        // The timers do not run meanwhile
+        MockClock::advance(Duration::from_millis(10));
+        let their_resp = create_handshake_response(&mut their_tun, my_init);
+        let my_resp = create_handshake_response(&mut my_tun, their_init);
+        MockClock::advance(Duration::from_millis(10));
+        let mine = my_tun.handle_incoming_packet(WgKind::HandshakeResp(their_resp));
+        let theirs = their_tun.handle_incoming_packet(WgKind::HandshakeResp(my_resp));
+        let (
+            TunnResult::WriteToNetwork(WgKind::Data(mine)),
+            TunnResult::WriteToNetwork(WgKind::Data(theirs)),
+        ) = (mine, theirs)
+        else {
+            panic!("expected two keepalives");
+        };
+        parse_keepalive(&mut their_tun, mine);
+        parse_keepalive(&mut my_tun, theirs);
+        assert!(my_tun.timers.is_initiator() || their_tun.timers.is_initiator());
+        assert_packet_roundtrip(&mut my_tun, &mut their_tun);
+        assert_packet_roundtrip(&mut their_tun, &mut my_tun);
+    }
+
     /// If it is never confirmed, a new handshake can begin.
     #[test]
     #[cfg(feature = "mock_instant")]

@@ -271,7 +271,8 @@ impl<R: Rng + Send> Tunn<R> {
         session_idx: usize,
     ) {
         self.timer_tick(TimeSessionEstablished);
-        self.timers.session_timers[session_idx % N_SESSIONS] = self.timers[TimeCurrent];
+        // To tell which of two sessions is newer, `TimeCurrent` is not exact enough
+        self.timers.session_timers[session_idx % N_SESSIONS] = self.timers.now();
         self.timers.is_initiator = is_initiator;
         self.timers.rekey_after_time = self.sample_timer(|p| &p.rekey_after_time);
     }
