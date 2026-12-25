@@ -766,6 +766,22 @@ impl<T: DeviceTransports> DeviceState<T> {
                 }
                 #[cfg_attr(not(feature = "daita"), expect(unused_mut))]
                 TunnResult::WriteToTunnel(mut packet) => {
+                    // Flush pending queue, in case this packet has confirmed a new session
+                    let packets = tunnel.get_queued_packets(|| tun_mtu.get());
+
+                    #[cfg(feature = "daita")]
+                    let packets = packets.filter_map(|p| match daita {
+                        Some(daita) => daita.on_tunnel_sent(p),
+                        None => Some(p),
+                    });
+
+                    for packet in packets {
+                        if let Err(_err) = udp_tx.send_to(packet.into(), addr).await {
+                            tracing::trace!("udp.send_to failed");
+                            break;
+                        }
+                    }
+
                     #[cfg(feature = "daita")]
                     if let Some(daita) = daita {
                         match daita.on_data_recv(packet) {

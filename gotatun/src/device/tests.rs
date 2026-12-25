@@ -645,6 +645,30 @@ async fn reconfigure_while_suspended_stays_down() {
     drop((alice, bob));
 }
 
+/// The side that responds to the handshake has to wait until it is confirmed. Then its packets must
+/// go out at once.
+#[tokio::test]
+#[test_log::test]
+async fn responder_sends_during_handshake() {
+    let (mut alice, mut bob, _eve) = mock::device_pair().await;
+    let held = bob.source_ipv4_override.clone();
+    // What Bob sends is held back meanwhile.
+    let held = held.lock().await;
+    alice.app_tx.send(mock::packet(b"from alice")).await;
+    sleep(Duration::from_millis(100)).await;
+    bob.app_tx.send(mock::packet(b"from bob")).await;
+    sleep(Duration::from_millis(100)).await;
+    drop(held);
+
+    let (at_alice, at_bob) = timeout(Duration::from_secs(2), async {
+        join!(alice.app_rx.recv(), bob.app_rx.recv())
+    })
+    .await
+    .expect("both packets should arrive");
+    assert_eq!(at_alice.as_bytes(), mock::packet(b"from bob").as_bytes());
+    assert_eq!(at_bob.as_bytes(), mock::packet(b"from alice").as_bytes());
+}
+
 /// [`Device::force_handshake`] performs a single handshake, and nothing once a session exists.
 #[tokio::test]
 #[test_log::test]

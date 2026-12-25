@@ -28,7 +28,7 @@ use crate::sleepyinstant::Instant;
 // Some constants, represent time in seconds
 // https://www.wireguard.com/papers/wireguard.pdf#page=14
 pub(crate) const REKEY_AFTER_TIME: Duration = Duration::from_secs(120);
-const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
+pub(crate) const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
 const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
 pub(crate) const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -170,7 +170,7 @@ impl Timers {
         self.params = params;
     }
 
-    fn is_initiator(&self) -> bool {
+    pub(super) fn is_initiator(&self) -> bool {
         self.is_initiator
     }
 
@@ -190,7 +190,7 @@ impl Timers {
     /// Compute the time elapsed since [`Self::time_started`] based on [`Instant::now`].
     /// This is guaranteed to be monotonic and no less than `self[TimeCurrent]`.
     /// It never panics.
-    fn now(&self) -> Duration {
+    pub(super) fn now(&self) -> Duration {
         Instant::now()
             .checked_duration_since(self.time_started)
             .unwrap_or(Duration::ZERO)
@@ -282,6 +282,7 @@ impl<R: Rng + Send> Tunn<R> {
         for session in &mut self.sessions {
             *session = None;
         }
+        self.unconfirmed = None;
 
         self.packet_queue.clear();
 
@@ -303,6 +304,10 @@ impl<R: Rng + Send> Tunn<R> {
                 *t = time_now;
             }
         }
+
+        self.unconfirmed.take_if(|unconfirmed| {
+            time_now.saturating_sub(unconfirmed.received_at) > REJECT_AFTER_TIME
+        });
     }
 
     /// Update the tunnel timers
@@ -343,7 +348,7 @@ impl<R: Rng + Send> Tunn<R> {
 
             // All ephemeral private keys and symmetric session keys are zeroed out after
             // (REJECT_AFTER_TIME * 3) ms if no new keys have been exchanged.
-            if now - session_established >= REJECT_AFTER_TIME * 3 {
+            if now - session_established >= REJECT_AFTER_TIME * 3 && self.unconfirmed.is_none() {
                 tracing::trace!("CONNECTION_EXPIRED(REJECT_AFTER_TIME * 3)");
                 self.handshake.set_expired();
                 self.clear_all();

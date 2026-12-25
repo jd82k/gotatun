@@ -88,6 +88,8 @@ pub struct Tunn<R: Rng + Send = StdRng> {
     sessions: [Option<session::Session>; N_SESSIONS],
     /// Index of the most recently used session.
     current: usize,
+    /// The session of the last handshake that the peer has initiated, until it is confirmed.
+    unconfirmed: Option<UnconfirmedSession>,
     /// Counter for slot selection when inserting new sessions.
     /// Used to find the next index in `sessions` with `session_counter % N_SESSIONS`.
     session_counter: usize,
@@ -101,6 +103,20 @@ pub struct Tunn<R: Rng + Send = StdRng> {
     rate_limiter: Arc<RateLimiter>,
     /// RNG used for handshake retry jitter.
     jitter_rng: R,
+}
+
+/// A session in which we are the responder, and have not received any data yet.
+///
+/// The handshake initiation may be a replay, which we cannot always tell. Only data that can be
+/// decrypted proves that the peer has the keys. Until then, the session must not be used to send,
+/// and the handshake does not count.
+///
+/// Ref: `next_keypair` in
+/// https://github.com/torvalds/linux/blob/9716c086c8e8b141d35aa61f2e96a2e83de212a7/drivers/net/wireguard/noise.c
+struct UnconfirmedSession {
+    session: session::Session,
+    /// When the handshake initiation was received, as in [`timers::Timers`].
+    received_at: Duration,
 }
 
 impl Tunn<StdRng> {
@@ -148,6 +164,7 @@ impl<R: Rng + Send> Tunn<R> {
             ),
             sessions: Default::default(),
             current: Default::default(),
+            unconfirmed: None,
             session_counter: Default::default(),
             tx_bytes: Default::default(),
             rx_bytes: Default::default(),
@@ -188,6 +205,7 @@ impl<R: Rng + Send> Tunn<R> {
         for s in &mut self.sessions {
             *s = None;
         }
+        self.unconfirmed = None;
     }
 
     /// Update the preshared key used for future handshakes.
@@ -240,6 +258,10 @@ impl<R: Rng + Send> Tunn<R> {
             Err(packet) => {
                 // If there is no session, queue the packet for future retry
                 self.queue_packet(packet);
+                if self.awaits_confirmation() {
+                    // The peer is about to confirm its handshake
+                    return None;
+                }
                 // Initiate a new handshake if none is in progress
                 self.format_handshake_initiation(false).map(Into::into)
             }
@@ -290,13 +312,14 @@ impl<R: Rng + Send> Tunn<R> {
         let (packet, session) = self.handshake.receive_handshake_initialization(p)?;
         self.rx_bytes += n_bytes;
 
-        // Store new session in next slot
-        let slot = self.next_session_slot();
-        self.put_session(slot, session);
+        // This replaces an older one that was not confirmed
+        self.unconfirmed = Some(UnconfirmedSession {
+            session,
+            received_at: self.timers.now(),
+        });
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
         self.timer_tick(TimerName::TimeLastPacketSent);
-        self.timer_tick_session_established(false, slot); // New session established, we are not the initiator
 
         self.tx_bytes += packet.as_bytes().len();
 
@@ -343,6 +366,33 @@ impl<R: Rng + Send> Tunn<R> {
         self.timer_tick(TimerName::TimeCookieReceived);
 
         Ok(TunnResult::Done)
+    }
+
+    /// Start to use the unconfirmed session, because the peer has proven that it has the keys.
+    fn confirm_session(&mut self) {
+        let Some(UnconfirmedSession {
+            session,
+            received_at,
+        }) = self.unconfirmed.take()
+        else {
+            return;
+        };
+        let slot = self.next_session_slot();
+        self.put_session(slot, session);
+        self.timers.session_timers[slot] = received_at;
+        self.set_current_session(slot);
+        // Otherwise, we have completed a handshake of our own in the meantime
+        if self.current == slot {
+            self.timer_tick_session_established(false, slot);
+            self.timers.session_timers[slot] = received_at;
+        }
+    }
+
+    /// Whether the peer has just initiated a handshake, and may still confirm it.
+    fn awaits_confirmation(&self) -> bool {
+        self.unconfirmed.as_ref().is_some_and(|unconfirmed| {
+            self.timers.now().saturating_sub(unconfirmed.received_at) < timers::REKEY_TIMEOUT
+        })
     }
 
     /// Update the slot index of the currently used session, if needed.
@@ -398,6 +448,16 @@ impl<R: Rng + Send> Tunn<R> {
         packet: Packet<WgData>,
     ) -> Result<Packet, WireGuardError> {
         let r_idx = packet.header.receiver_idx.get();
+
+        if let Some(UnconfirmedSession { session, .. }) = &self.unconfirmed
+            && session.receiving_index.value() == r_idx
+        {
+            let decapsulated_packet = session.receive_packet_data(packet)?;
+            self.confirm_session();
+            self.timer_tick(TimerName::TimeLastPacketReceived);
+            self.rx_bytes += decapsulated_packet.as_bytes().len();
+            return Ok(decapsulated_packet);
+        }
 
         // Search for the matching session. Almost always self.current, but older
         // sessions may still receive packets during a key transition.
@@ -459,12 +519,13 @@ impl<R: Rng + Send> Tunn<R> {
         self.timers.rekey_timeout = self.sample_timer(|p| &p.rekey_timeout);
     }
 
-    /// Encapsulate and return all queued packets.
+    /// Encapsulate and return all queued packets, if there is a session.
     pub fn get_queued_packets(
         &mut self,
         mut tun_mtu: impl FnMut() -> u16,
     ) -> impl Iterator<Item = WgKind> {
         core::iter::from_fn(move || {
+            self.sessions[self.current % N_SESSIONS].as_ref()?;
             self.dequeue_packet()
                 .and_then(|packet| self.handle_outgoing_packet(packet, &mut tun_mtu))
         })
@@ -904,6 +965,95 @@ mod tests {
             matches!(over, Some(WgKind::HandshakeInit(_))),
             "expected a new handshake instead of an encapsulated data packet, got {over:?}"
         );
+    }
+
+    /// The responder must not use the session, nor count the handshake, before the initiator has
+    /// proven that it has the keys. The first message may be a replay.
+    #[test]
+    fn responder_waits_until_session_is_confirmed() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let init = create_handshake_init(&mut my_tun);
+        let resp = create_handshake_response(&mut their_tun, init);
+        assert_eq!(their_tun.time_since_last_handshake(), None);
+
+        // The packet has to wait. There is no need for another handshake yet.
+        let sent = create_ipv4_udp_packet();
+        let result = their_tun.dangerously_handle_outgoing_packet(sent.clone().into_bytes());
+        assert!(result.is_none(), "{result:?}");
+        assert_eq!(their_tun.get_queued_packets(|| 1500).count(), 0);
+
+        let result = my_tun.handle_incoming_packet(WgKind::HandshakeResp(resp));
+        let TunnResult::WriteToNetwork(WgKind::Data(keepalive)) = result else {
+            panic!("expected a keepalive, got {result:?}");
+        };
+        parse_keepalive(&mut their_tun, keepalive);
+        assert!(their_tun.time_since_last_handshake().is_some());
+        let queued: Vec<_> = their_tun.get_queued_packets(|| 1500).collect();
+        assert_eq!(queued.len(), 1);
+        for packet in queued {
+            let result = my_tun.handle_incoming_packet(packet);
+            assert!(matches!(result, TunnResult::WriteToTunnel(p) if !p.is_empty()));
+        }
+        assert_packet_roundtrip(&mut my_tun, &mut their_tun);
+        assert_packet_roundtrip(&mut their_tun, &mut my_tun);
+    }
+
+    /// Another handshake replaces one that was never confirmed.
+    #[test]
+    #[cfg(feature = "mock_instant")]
+    fn unconfirmed_session_does_not_replace_the_current_one() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        MockClock::advance(Duration::from_secs(30));
+        my_tun.update_timers().unwrap();
+        for _ in 0..2 * N_SESSIONS {
+            MockClock::advance(Duration::from_secs(1));
+            their_tun.handshake.reset();
+            let init = create_handshake_init(&mut their_tun);
+            let _lost = create_handshake_response(&mut my_tun, init);
+        }
+        let age = my_tun.time_since_last_handshake().unwrap();
+        assert!(age >= Duration::from_secs(30), "{age:?}");
+        // We have made the session, so we still have to renew it.
+        assert!(my_tun.timers.is_initiator());
+        assert_packet_roundtrip(&mut my_tun, &mut their_tun);
+        MockClock::advance(Duration::from_secs(1));
+        their_tun.handshake.reset();
+        complete_handshake(&mut their_tun, &mut my_tun);
+        assert_packet_roundtrip(&mut my_tun, &mut their_tun);
+    }
+
+    /// If it is never confirmed, a new handshake can begin.
+    #[test]
+    #[cfg(feature = "mock_instant")]
+    fn responder_starts_its_own_handshake_if_session_is_not_confirmed() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let init = create_handshake_init(&mut my_tun);
+        let _lost = create_handshake_response(&mut their_tun, init);
+        MockClock::advance(REKEY_TIMEOUT);
+        their_tun.update_timers().unwrap();
+        let packet = create_ipv4_udp_packet().into_bytes();
+        let result = their_tun.dangerously_handle_outgoing_packet(packet);
+        assert!(matches!(result, Some(WgKind::HandshakeInit(_))));
+    }
+
+    /// The timers may run between the handshake and its confirmation, also after a long silence.
+    #[test]
+    #[cfg(feature = "mock_instant")]
+    fn expired_tunnel_can_respond() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        MockClock::advance(timers::REJECT_AFTER_TIME * 4);
+        assert!(their_tun.update_timers().is_err());
+        let init = create_handshake_init(&mut my_tun);
+        let resp = create_handshake_response(&mut their_tun, init);
+        MockClock::advance(Duration::from_millis(250));
+        their_tun.update_timers().unwrap();
+        let result = my_tun.handle_incoming_packet(WgKind::HandshakeResp(resp));
+        let TunnResult::WriteToNetwork(WgKind::Data(keepalive)) = result else {
+            panic!("expected a keepalive, got {result:?}");
+        };
+        parse_keepalive(&mut their_tun, keepalive);
+        their_tun.update_timers().unwrap();
+        assert_packet_roundtrip(&mut their_tun, &mut my_tun);
     }
 
     #[test]
